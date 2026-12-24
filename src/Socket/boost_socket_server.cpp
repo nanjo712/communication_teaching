@@ -1,9 +1,17 @@
 #include <boost/asio.hpp>
+
+#include <chrono>
+#include <ctime>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <string>
 
 using boost::asio::ip::tcp;
+
+static const char* kHelpMessage =
+    "Commands: time | echo <string> | help | exit";
 
 std::string get_current_time()
 {
@@ -19,59 +27,94 @@ std::string get_current_time()
 class Session : public std::enable_shared_from_this<Session>
 {
    public:
-    Session(tcp::socket socket) : socket_(std::move(socket)) {}
+    explicit Session(tcp::socket socket) : socket_(std::move(socket)) {}
     ~Session() { std::cout << "Session closed" << std::endl; }
 
     void start() { do_read(); }
 
    private:
+    // Commands are newline delimited, one reply line per command.
     void do_read()
     {
         auto self(shared_from_this());
-        socket_.async_read_some(
-            boost::asio::buffer(read_buffer),
+        boost::asio::async_read_until(
+            socket_, boost::asio::dynamic_buffer(read_buffer_), '\n',
             [this, self](std::error_code ec, std::size_t length)
             {
-                if (!ec)
+                if (ec)
                 {
-                    // Modify Code here
-                    read_buffer[length] = '\0';
-                    std::cout << "Received: " << read_buffer << std::endl;
-                    if (strcmp(read_buffer, "time") == 0)
-                    {
-                        std::string time = get_current_time();
-                        std::copy(time.begin(), time.end(), write_buffer);
-                        do_write(time.size());
-                    }
-                    else
-                    {
-                        std::copy(read_buffer, read_buffer + length,
-                                  write_buffer);
-                        do_write(length);
-                    }
+                    return;
                 }
+
+                std::string command = read_buffer_.substr(0, length);
+                read_buffer_.erase(0, length);
+                if (!command.empty() && command.back() == '\n')
+                {
+                    command.pop_back();
+                }
+                if (!command.empty() && command.back() == '\r')
+                {
+                    command.pop_back();
+                }
+
+                std::cout << "Received: " << command << std::endl;
+
+                bool close_after_write = false;
+                std::string response;
+
+                if (command == "time")
+                {
+                    response = get_current_time();
+                }
+                else if (command == "help")
+                {
+                    response = kHelpMessage;
+                }
+                else if (command == "echo" ||
+                         command.rfind("echo ", 0) == 0)
+                {
+                    response = command.size() > 5 ? command.substr(5) : "";
+                }
+                else if (command == "exit")
+                {
+                    response = "Bye.";
+                    close_after_write = true;
+                }
+                else
+                {
+                    response =
+                        "Unknown command. Type 'help' for a list of commands.";
+                }
+
+                do_write(response + "\n", close_after_write);
             });
     }
 
-    void do_write(std::size_t length)
+    void do_write(std::string response, bool close_after_write)
     {
         auto self(shared_from_this());
+        auto data = std::make_shared<std::string>(std::move(response));
         boost::asio::async_write(
-            socket_, boost::asio::buffer(write_buffer, length),
-            [this, self](std::error_code ec, std::size_t /*length*/)
+            socket_, boost::asio::buffer(*data),
+            [this, self, data, close_after_write](std::error_code ec,
+                                                  std::size_t /*length*/)
             {
-                if (!ec)
+                if (ec)
                 {
-                    do_read();
+                    return;
                 }
+                if (close_after_write)
+                {
+                    boost::system::error_code ignored;
+                    socket_.close(ignored);
+                    return;
+                }
+                do_read();
             });
     }
 
-    void close() { socket_.close(); }
-
     tcp::socket socket_;
-    char read_buffer[1024];
-    char write_buffer[1024];
+    std::string read_buffer_;
 };
 
 class Server
@@ -106,6 +149,7 @@ int main()
     {
         boost::asio::io_context io_context;
         Server s(io_context, 12345);
+        std::cout << "Server listening on port 12345" << std::endl;
         io_context.run();
     }
     catch (std::exception& e)
